@@ -1,0 +1,124 @@
+# Tank Monitor - ESP32-S3 BLE scanner for Otodata Nee-Vo propane tank
+#
+# Scans the Nee-Vo's BLE advertisements (device name in the scan response is
+# "level: NN.N % horiz"), parses the level, and publishes it to Home Assistant
+# over WiFi via ESPHome's native API. No gateway, no MQTT broker needed.
+#
+# This replaces the archived nRF5284 firmware (firmware/nrf52_archive/) - the
+# decode logic is identical, but the nRF5284 has no WiFi so it couldn't bridge
+# BLE-outdoors to HA-indoors. The ESP32-S3 does both: BLE to the Nee-Vo (short
+# range, near the tank), WiFi to HA (through walls, long range).
+#
+# Install (pick one):
+#   - ESPHome dashboard: add this YAML as a new device, install over USB.
+#   - CLI:  esphome run esphome/tank_monitor.yaml
+# First-time WiFi: if the SSID in secrets.yaml isn't found, the device boots
+# into a captive-portal AP "NRF Tank Scanner Setup" to capture WiFi creds.
+#
+# Decode: active BLE scan, filter by the Nee-Vo's MAC, parse "level: NN.N %"
+# from the device name. Confirmed working on ESP32 by multiple users in the HA
+# community thread - no GATT fallback needed on this platform (the nRF5284
+# build carried one as a contingency; ESPHome's active scan solicits the
+# response reliably). See docs/neevo/ble-protocol.md.
+
+substitutions:
+  # Nee-Vo MAC (on-air byte order, ESPHome normalizes). From ble_output_det.txt.
+  neevo_mac: "CD:4F:AC:08:CA:31"
+  # Stale threshold: the Nee-Vo broadcasts on a ~20-min cycle (sealed 10-15 yr
+  # battery). If no advertisement arrives within this many minutes, the
+  # "Nee-Vo Heard" binary sensor flips OFF so you can alert on it.
+  stale_minutes: "30"
+
+esphome:
+  name: nrf-tank-scanner
+  friendly_name: "NRF Tank Scanner"
+  comment: "Otodata Nee-Vo propane tank BLE scanner"
+  # mDNS hostname -> nrf-tank-scanner.local (shows in network sweeps).
+  # ESPHome requires lowercase a-z, 0-9, hyphens in name; underscores aren't
+  # accepted. Rename here if you want a different hostname.
+  name_add_mac_suffix: false
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "NRF Tank Scanner Setup"
+    password: !secret ap_password
+
+captive_portal:
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  platform: esphome
+  password: !secret ota_password
+
+esp32:
+  # Generic ESP32-S3 dev board. N16R8 = 16 MB flash / 8 MB PSRAM - flash_size
+  # below overrides the board's default. PSRAM isn't needed by this config
+  # (BLE scan + template sensors use little RAM), so it isn't enabled here.
+  # If your specific S3 board is a Lolin S3 / Piezo S3 / etc., swap the board
+  # ID for the closest match - the rest of the config is board-agnostic.
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: arduino
+
+esp32_ble_tracker:
+  active: true
+  on_ble_advertise:
+    - mac_address: $neevo_mac
+      then:
+        - lambda: |-
+            // Nee-Vo puts the tank level in its BLE device name (scan
+            // response), format "level: NN.N % horiz" (or "vert").
+            // See docs/neevo/ble-protocol.md.
+            id(last_seen_ms) = millis();
+            std::string name = x.get_name();
+            if (esphome::str_startswith(name, "level:")) {
+              name.erase(0, 7);  // strip "level: "
+              std::string value = esphome::str_until(name.c_str(), ' ');
+              float pct = atof(value.c_str());
+              if (pct >= 0.0f && pct <= 100.0f) {
+                id(propane_level).publish_state(pct);
+              }
+            }
+
+globals:
+  - id: last_seen_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+
+sensor:
+  - platform: template
+    name: "Propane Level"
+    id: propane_level
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    icon: mdi:propane-tank
+    update_interval: never  # only updated from the BLE callback above
+
+  # Signal strength of the Nee-Vo at the scanner - useful for diagnosing
+  # range/placement. Reported automatically by the BLE tracker.
+  - platform: ble_rssi
+    name: "Nee-Vo RSSI"
+    mac_address: $neevo_mac
+
+binary_sensor:
+  # ON while the Nee-Vo is being heard within the stale window; flips OFF if
+  # no advertisement arrives for $stale_minutes minutes. Use this for HA
+  # alerts ("tank scanner hasn't heard the Nee-Vo in 30 min").
+  - platform: template
+    name: "Nee-Vo Heard"
+    lambda: |-
+      if (id(last_seen_ms) == 0) return false;
+      return (millis() - id(last_seen_ms)) < (uint32_t)($stale_minutes * 60 * 1000);
+    update_interval: 60s
